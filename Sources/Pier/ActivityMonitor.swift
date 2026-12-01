@@ -212,13 +212,21 @@ enum ActivityParser {
       // this, every line was split, re-joined and lowercased before the first
       // check could reject it.
       guard mightMentionMCP(line) else { return nil }
-      let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-      guard tokens.count >= 3, let pid = Int32(tokens[0]) else { return nil }
-      let command = tokens.dropFirst(2).joined(separator: " ")
-      let lower = command.lowercased()
-      guard isMCPCommand(lower), !lower.hasPrefix("ps ") else { return nil }
+      // pid and user, then the command. The command is checked raw before it
+      // is normalized: most lines that mention "mcp" only do so deep in a
+      // flag, and rejecting them costs three tokens, not the whole line.
+      let isSpace = { (c: Character) in c == " " || c == "\t" }
+      let fields = line.split(
+        maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: isSpace)
+      guard fields.count == 3, let pid = Int32(fields[0]), isMCPCommand(fields[2]) else {
+        return nil
+      }
+      let tokens = fields[2].split(whereSeparator: isSpace)
+      let command = tokens.joined(separator: " ")
+      guard !command.lowercased().hasPrefix("ps ") else { return nil }
+      let user = fields[1]
       return Raw(
-        pid: pid, user: String(tokens[1]), command: command,
+        pid: pid, user: String(user), command: command,
         label: mcpLabel(command: command, mcpish: mcpish))
     }
 
@@ -321,13 +329,28 @@ enum ActivityParser {
   /// Excluded on purpose: Chrome *launched by* chrome-devtools-mcp (mcp only
   /// in `--user-data-dir=…`), harness CLIs listing `mcp__…` tool names in flag
   /// values, and `grep mcp` / `sed …MCP…` pipelines.
-  static func isMCPCommand(_ lower: String) -> Bool {
+  ///
+  /// Takes the command raw or lowercased: only the three tokens it looks at
+  /// are lowercased, so a caller needn't lowercase a whole line to ask.
+  static func isMCPCommand<S: StringProtocol>(_ command: S) -> Bool
+  where S.SubSequence == Substring {
     let mcpish = { (s: String) in s.contains("mcp") || s.contains("modelcontextprotocol") }
-    let tokens = lower.split(separator: " ").filter { !$0.hasPrefix("-") }
-    guard let first = tokens.first else { return false }
+    // Only the first three non-flag tokens matter. Splitting the whole line
+    // first cost most of MCP detection: ~160 lines pass the prefilter on a
+    // busy machine, and a browser's or an agent's command line runs to
+    // thousands of characters of flags.
+    var heads: [String] = []
+    var rest = command[...]
+    while heads.count < 3, !rest.isEmpty {
+      let end = rest.firstIndex(where: { $0 == " " || $0 == "\t" }) ?? rest.endIndex
+      let token = rest[..<end]
+      if !token.isEmpty, !token.hasPrefix("-") { heads.append(token.lowercased()) }
+      rest = end == rest.endIndex ? "" : rest[rest.index(after: end)...]
+    }
+    guard let first = heads.first else { return false }
     let binary = URL(fileURLWithPath: String(first)).lastPathComponent
     if textTools.contains(binary) { return false }
-    return tokens.prefix(3).contains { mcpish(String($0)) }
+    return heads.contains(where: mcpish)
   }
 
   /// "node /a/b/mcp-server/index.js" → "node · mcp-server";
