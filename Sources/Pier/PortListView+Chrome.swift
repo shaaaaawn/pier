@@ -15,11 +15,11 @@ import SwiftUI
 extension PortListView {
   // MARK: - Header / footer
 
-  var header: some View {
+  func header(visibleCount: Int) -> some View {
     HStack(spacing: 7) {
       // .template + foregroundStyle so the glyph follows the appearance
       // (dark on light, light on dark) instead of baking in one color.
-      Image(nsImage: PierGlyph.image())
+      Image(nsImage: PierGlyph.cached)
         .renderingMode(.template)
         .resizable()
         .frame(width: 15, height: 15)
@@ -88,10 +88,6 @@ extension PortListView {
     .padding(.bottom, 7)
   }
 
-  var visibleCount: Int {
-    monitor.visibleCount(matching: search, filter: filter, hideSystem: hideSystem)
-  }
-
   /// Sort control. Lives in the header, not the chip row: at the 340pt minimum
   /// panel width the five scope chips already fill that row exactly, and adding
   /// anything made their labels wrap ("Co/nta/ine/rs"). `--render-fixture-narrow`
@@ -156,7 +152,7 @@ extension PortListView {
   /// ambiguous: a blocked cmux socket looked exactly like no cmux at all.
   @ViewBuilder
   var cmuxBanner: some View {
-    if let hint = monitor.cmuxStatus.hint {
+    if let hint = monitor.cmuxStatus.hint(configuredMode: monitor.cmuxConfiguredMode) {
       HStack(spacing: 5) {
         Image(systemName: "rectangle.split.3x1")
           .font(.system(size: 9))
@@ -178,7 +174,7 @@ extension PortListView {
       )
       .padding(.horizontal, 12)
       .padding(.bottom, 8)
-      .help(monitor.cmuxStatus.detail ?? hint)
+      .help(monitor.cmuxStatus.detail(configuredMode: monitor.cmuxConfiguredMode) ?? hint)
     }
   }
 

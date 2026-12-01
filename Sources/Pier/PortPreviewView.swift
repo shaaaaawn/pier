@@ -14,6 +14,9 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
   static let timeout: TimeInterval = 10
 
   @Published private(set) var state: LoadState = .idle
+  /// True while the panel is closed and the webview has been unloaded to
+  /// `about:blank` so offscreen JS/WebGL/HMR stops burning CPU.
+  private(set) var isSuspended = false
   /// Non-persistent store: a previewed dev server's cookies, localStorage and
   /// caches would otherwise be written into Pier's container and outlive the
   /// preview. Nothing a preview loads should survive it.
@@ -22,7 +25,7 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
     configuration.websiteDataStore = .nonPersistent()
     return WKWebView(frame: .zero, configuration: configuration)
   }()
-  private var lastURL: URL?
+  private(set) var lastURL: URL?
   private var timeoutItem: DispatchWorkItem?
   /// The URL Pier asked for. Navigation away from it — another host, or on
   /// loopback another port — is refused; see `PreviewNavigationPolicy`.
@@ -34,6 +37,7 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
   }
 
   func load(_ url: URL) {
+    isSuspended = false
     lastURL = url
     expected = url
     state = .loading
@@ -43,6 +47,27 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
 
   func reload() {
     if let url = lastURL { load(url) }
+  }
+
+  /// Unload the active page when the panel hides or the drawer collapses so
+  /// rAF loops, timers, WebGL, and HMR sockets stop running in WebKit's helper
+  /// processes while nobody can see the card. `lastURL` stays intact for
+  /// `resume()`.
+  func suspend() {
+    guard !isSuspended else { return }
+    isSuspended = true
+    timeoutItem?.cancel()
+    timeoutItem = nil
+    webView.stopLoading()
+    webView.loadHTMLString("", baseURL: nil)
+    state = .idle
+  }
+
+  /// Reload `lastURL` when the panel becomes visible again after `suspend()`.
+  func resume() {
+    guard isSuspended else { return }
+    isSuspended = false
+    reload()
   }
 
   /// Give the page a desktop-width layout viewport. pageZoom reflows (unlike
@@ -76,8 +101,8 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
   }
 
   private func fail(_ error: Error) {
-    // stopLoading() (timeout, reload race) surfaces as a cancelled error.
-    if (error as NSError).code == NSURLErrorCancelled { return }
+    // stopLoading() (timeout, reload race, suspend) surfaces as a cancelled error.
+    if isSuspended || (error as NSError).code == NSURLErrorCancelled { return }
     timeoutItem?.cancel()
     state = .failed(error.localizedDescription)
   }
@@ -109,6 +134,7 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    guard !isSuspended else { return }
     timeoutItem?.cancel()
     state = .loaded
   }
@@ -241,9 +267,26 @@ struct PortPreviewView: View {
     .padding(.bottom, 8)
     .padding(.top, 2)
     .onAppear {
-      guard fixtureState == nil, let url = entry.previewURL else { return }
+      guard fixtureState == nil, panelVisible, let url = entry.previewURL else { return }
       controller.applyViewport(viewport, cardWidth: cardWidth)
       controller.load(url)
+    }
+    .onDisappear {
+      guard fixtureState == nil else { return }
+      controller.suspend()
+    }
+    .onChange(of: panelVisible) { visible in
+      guard fixtureState == nil else { return }
+      if visible {
+        controller.applyViewport(viewport, cardWidth: cardWidth)
+        if controller.lastURL == nil, let url = entry.previewURL {
+          controller.load(url)
+        } else {
+          controller.resume()
+        }
+      } else {
+        controller.suspend()
+      }
     }
     .onChange(of: viewportRaw) { _ in
       guard fixtureState == nil else { return }
@@ -358,8 +401,10 @@ struct PortPreviewView: View {
     default:
       if fixtureState != nil {
         placeholderContent
-      } else {
+      } else if panelVisible {
         WebViewRepresentable(controller: controller)
+      } else {
+        Color.clear
       }
     }
   }

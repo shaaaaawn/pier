@@ -15,18 +15,20 @@ import SwiftUI
 extension PortListView {
   // MARK: - Rows
 
-  func rowView(_ row: PortRow, groupTitle: String) -> some View {
+  func rowView(
+    _ row: PortRow, groupTitle: String, watchedPorts: Set<Int>, lanIP: String?
+  ) -> some View {
     VStack(spacing: 0) {
       if row.isCluster {
-        clusterRow(row, groupTitle: groupTitle)
+        clusterRow(row, groupTitle: groupTitle, watchedPorts: watchedPorts, lanIP: lanIP)
         if isClusterExpanded(row) {
           ForEach(row.entries) { entry in
-            subRow(entry)
+            subRow(entry, watchedPorts: watchedPorts, lanIP: lanIP)
             expansion(for: entry)
           }
         }
       } else {
-        singleRow(row.primary, groupTitle: groupTitle)
+        singleRow(row.primary, groupTitle: groupTitle, watchedPorts: watchedPorts, lanIP: lanIP)
         expansion(for: row.primary)
       }
     }
@@ -44,31 +46,32 @@ extension PortListView {
     }
   }
 
-  func singleRow(_ entry: PortEntry, groupTitle: String) -> some View {
+  func singleRow(
+    _ entry: PortEntry, groupTitle: String, watchedPorts: Set<Int>, lanIP: String?
+  ) -> some View {
     // The group header already names the attribution; only show a badge when
     // it adds something (a cmux surface), and promote the process line when it
     // doesn't — one tighter line instead of two saying the same thing.
-    return HStack(alignment: .center, spacing: 10) {
-      portButton(entry)
-      VStack(alignment: .leading, spacing: 2) {
-        titleLine(entry, groupTitle: groupTitle)
-        metaLine(entry, groupTitle: groupTitle)
+    HoverableRow(loadTooltip: { done in loadTooltip(entry, completion: done) }) {
+      isHovered, tooltip in
+      HStack(alignment: .center, spacing: 10) {
+        portButton(entry)
+        VStack(alignment: .leading, spacing: 2) {
+          titleLine(entry, groupTitle: groupTitle, watchedPorts: watchedPorts, lanIP: lanIP)
+          metaLine(entry, groupTitle: groupTitle)
+        }
+        Spacer(minLength: 4)
+        trailingSlot(entry, isHovered: isHovered)
       }
-      Spacer(minLength: 4)
-      trailingSlot(entry)
+      .padding(.leading, 12)
+      .padding(.trailing, 10)
+      .padding(.vertical, 4.5)
+      .background(rowHighlight(isHovered))
+      .contentShape(Rectangle())
+      .onTapGesture { togglePreview(entry) }
+      .help(tooltip)
+      .contextMenu { portContextMenu(entry, watchedPorts: watchedPorts, lanIP: lanIP) }
     }
-    .padding(.leading, 12)
-    .padding(.trailing, 10)
-    .padding(.vertical, 4.5)
-    .background(rowHighlight(entry.id))
-    .contentShape(Rectangle())
-    .onTapGesture { togglePreview(entry) }
-    .onHover { hovering in
-      hover(entry.id, hovering: hovering)
-      if hovering { loadTooltip(entry) }
-    }
-    .help(tooltips[entry.id] ?? "")
-    .contextMenu { portContextMenu(entry) }
   }
 
   /// Anywhere on a row toggles its preview. UDP (and anything without a
@@ -112,63 +115,67 @@ extension PortListView {
     }
   }
 
-  func clusterRow(_ row: PortRow, groupTitle: String) -> some View {
+  func clusterRow(
+    _ row: PortRow, groupTitle: String, watchedPorts: Set<Int>, lanIP: String?
+  ) -> some View {
     let entry = row.primary
-    return HStack(alignment: .center, spacing: 10) {
-      portButton(entry)
-      VStack(alignment: .leading, spacing: 2) {
-        titleLine(entry, groupTitle: groupTitle, count: row.totalCount)
-        metaLine(entry, groupTitle: groupTitle)
+    return HoverableRow { isHovered, _ in
+      HStack(alignment: .center, spacing: 10) {
+        portButton(entry)
+        VStack(alignment: .leading, spacing: 2) {
+          titleLine(
+            entry, groupTitle: groupTitle, count: row.totalCount,
+            watchedPorts: watchedPorts, lanIP: lanIP)
+          metaLine(entry, groupTitle: groupTitle)
+        }
+        Spacer(minLength: 4)
+        // A cluster is one pid holding several ports, so it gets its own kill —
+        // otherwise the only way to stop it was to expand the cluster first and
+        // kill a child row, which reads as "kill does nothing".
+        ZStack(alignment: .trailing) {
+          usageStrip(entry.usage, pid: entry.pid)
+            .opacity(isHovered ? 0 : 1)
+          clusterKillButton(entry, visible: isHovered)
+        }
       }
-      Spacer(minLength: 4)
-      // A cluster is one pid holding several ports, so it gets its own kill —
-      // otherwise the only way to stop it was to expand the cluster first and
-      // kill a child row, which reads as "kill does nothing".
-      ZStack(alignment: .trailing) {
-        usageStrip(entry.usage, pid: entry.pid)
-          .opacity(hoveredRowID == row.id ? 0 : 1)
-        clusterKillButton(entry, rowID: row.id)
+      .padding(.leading, 12)
+      .padding(.trailing, 10)
+      .padding(.vertical, 4.5)
+      .background(rowHighlight(isHovered))
+      .overlay(alignment: .leading) {
+        Image(systemName: "chevron.right")
+          .font(.system(size: 9, weight: .bold))
+          .foregroundStyle(.secondary)
+          .rotationEffect(.degrees(isClusterExpanded(row) ? 90 : 0))
+          .padding(.leading, 4)
       }
+      .contentShape(Rectangle())
+      .onTapGesture { toggleCluster(row) }
+      .contextMenu { portContextMenu(row.primary, watchedPorts: watchedPorts, lanIP: lanIP) }
     }
-    .padding(.leading, 12)
-    .padding(.trailing, 10)
-    .padding(.vertical, 4.5)
-    .background(rowHighlight(row.id))
-    .overlay(alignment: .leading) {
-      Image(systemName: "chevron.right")
-        .font(.system(size: 9, weight: .bold))
-        .foregroundStyle(.secondary)
-        .rotationEffect(.degrees(isClusterExpanded(row) ? 90 : 0))
-        .padding(.leading, 4)
-    }
-    .contentShape(Rectangle())
-    .onTapGesture { toggleCluster(row) }
-    .contextMenu { portContextMenu(row.primary) }
-    .onHover { hovering in hover(row.id, hovering: hovering) }
   }
 
-  func subRow(_ entry: PortEntry) -> some View {
-    HStack(alignment: .center, spacing: 8) {
-      portButton(entry)
-      Text(entry.bindSummary)
-        .font(.system(size: 11))
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-      Spacer(minLength: 4)
-      trailingSlot(entry)
+  func subRow(_ entry: PortEntry, watchedPorts: Set<Int>, lanIP: String?) -> some View {
+    HoverableRow(loadTooltip: { done in loadTooltip(entry, completion: done) }) {
+      isHovered, tooltip in
+      HStack(alignment: .center, spacing: 8) {
+        portButton(entry)
+        Text(entry.bindSummary)
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        trailingSlot(entry, isHovered: isHovered)
+      }
+      .padding(.leading, 26)
+      .padding(.trailing, 10)
+      .padding(.vertical, 3)
+      .background(rowHighlight(isHovered))
+      .contentShape(Rectangle())
+      .onTapGesture { togglePreview(entry) }
+      .help(tooltip)
+      .contextMenu { portContextMenu(entry, watchedPorts: watchedPorts, lanIP: lanIP) }
     }
-    .padding(.leading, 26)
-    .padding(.trailing, 10)
-    .padding(.vertical, 3)
-    .background(rowHighlight(entry.id))
-    .contentShape(Rectangle())
-    .onTapGesture { togglePreview(entry) }
-    .onHover { hovering in
-      hover(entry.id, hovering: hovering)
-      if hovering { loadTooltip(entry) }
-    }
-    .help(tooltips[entry.id] ?? "")
-    .contextMenu { portContextMenu(entry) }
   }
 
   // MARK: - Row pieces
@@ -203,12 +210,12 @@ extension PortListView {
   /// Right-click: copy, open, hide. Hiding is the lightweight answer to "this
   /// port is always there and I don't care" — it keeps running, unlisted.
   @ViewBuilder
-  func portContextMenu(_ entry: PortEntry) -> some View {
+  func portContextMenu(_ entry: PortEntry, watchedPorts: Set<Int>, lanIP: String?) -> some View {
     if let url = entry.previewURL {
       Button("Open in Browser") { NSWorkspace.shared.open(url) }
     }
     Button("Copy localhost:\(String(entry.port))") { copyAddress(entry) }
-    if entry.isOnLAN, let ip = LAN.ipv4() {
+    if entry.isOnLAN, let ip = lanIP {
       Button("Copy LAN URL (\(ip):\(String(entry.port)))") {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString("http://\(ip):\(entry.port)", forType: .string)
@@ -227,7 +234,7 @@ extension PortListView {
       }
     }
     Divider()
-    if HiddenPorts.parse(watchedPortsText).contains(entry.port) {
+    if watchedPorts.contains(entry.port) {
       Button("Stop Notifying for :\(String(entry.port))") { WatchedPorts.toggle(entry.port) }
     } else {
       Button("Notify When :\(String(entry.port)) Starts or Stops") {
@@ -246,9 +253,8 @@ extension PortListView {
   }
 
   /// Kill for a clustered row — one pid, so it takes every port under it.
-  func clusterKillButton(_ entry: PortEntry, rowID: String) -> some View {
-    let visible = hoveredRowID == rowID
-    return Button {
+  func clusterKillButton(_ entry: PortEntry, visible: Bool) -> some View {
+    Button {
       pending = .kill(entry)
     } label: {
       Image(systemName: "xmark.circle")
@@ -322,7 +328,10 @@ extension PortListView {
   // been up, and whether the network can reach it.
 
   /// Name, then tags that only appear when they mean something.
-  func titleLine(_ entry: PortEntry, groupTitle: String, count: Int? = nil) -> some View {
+  func titleLine(
+    _ entry: PortEntry, groupTitle: String, count: Int? = nil,
+    watchedPorts: Set<Int>, lanIP: String?
+  ) -> some View {
     // No leading glyph: names line up down the list, and a dev server already
     // reads as one — "Vite", "Angular · storefront".
     HStack(spacing: 5) {
@@ -335,7 +344,7 @@ extension PortListView {
       if let count, count > 1 { countChip(count) }
       if entry.isOnLAN {
         tag("LAN", tint: Color(nsColor: .systemBlue))
-          .help(lanHelp(entry))
+          .help(lanHelp(entry, ip: lanIP))
       }
       if let tunnel = entry.tunnel {
         // LAN is your network; public is the internet.
@@ -354,7 +363,7 @@ extension PortListView {
           .help(
             "Whatever started this — an agent, a terminal — has exited. It's still serving.")
       }
-      if HiddenPorts.parse(watchedPortsText).contains(entry.port) {
+      if watchedPorts.contains(entry.port) {
         Image(systemName: "bell.fill")
           .font(.system(size: 9))
           .foregroundStyle(.secondary)
@@ -429,11 +438,11 @@ extension PortListView {
     MemoryPressure.warning.statusTint.map { Color(nsColor: $0) } ?? .orange
   }
 
-  func lanHelp(_ entry: PortEntry) -> String {
+  func lanHelp(_ entry: PortEntry, ip: String?) -> String {
     var text =
       "Listening on every interface (\(entry.bindSummary)) — other devices on your "
       + "network can reach it unless the firewall blocks it."
-    if let ip = LAN.ipv4() { text += "\nhttp://\(ip):\(entry.port)" }
+    if let ip { text += "\nhttp://\(ip):\(entry.port)" }
     return text
   }
 
@@ -480,19 +489,18 @@ extension PortListView {
 
   /// Trailing slot: usage while idle, actions on hover. Both occupy the same
   /// space so rows never reflow as the pointer moves.
-  func trailingSlot(_ entry: PortEntry) -> some View {
+  func trailingSlot(_ entry: PortEntry, isHovered: Bool) -> some View {
     ZStack(alignment: .trailing) {
       usageStrip(entry.usage, pid: entry.pid)
-        .opacity(hoveredRowID == entry.id ? 0 : 1)
-      actionButtons(entry, rowID: entry.id)
+        .opacity(isHovered ? 0 : 1)
+      actionButtons(entry, visible: isHovered)
     }
   }
 
   /// Hover-revealed actions in a stable-width trailing slot. Kill is the only
   /// red element — and only while its row is hovered.
-  func actionButtons(_ entry: PortEntry, rowID: String) -> some View {
-    let visible = hoveredRowID == rowID
-    return HStack(spacing: 10) {
+  func actionButtons(_ entry: PortEntry, visible: Bool) -> some View {
+    HStack(spacing: 10) {
       if entry.proto == .tcp {
         Button {
           toggle(entry.id, mode: .preview)
@@ -566,28 +574,19 @@ extension PortListView {
     }
   }
 
-  func rowHighlight(_ id: String) -> some View {
+  func rowHighlight(_ isHovered: Bool) -> some View {
     RoundedRectangle(cornerRadius: 6)
-      .fill(Color.primary.opacity(hoveredRowID == id ? 0.06 : 0))
+      .fill(Color.primary.opacity(isHovered ? 0.06 : 0))
       .padding(.horizontal, 4)
-  }
-
-  func hover(_ id: String, hovering: Bool) {
-    if hovering {
-      hoveredRowID = id
-    } else if hoveredRowID == id {
-      hoveredRowID = nil
-    }
   }
 
   // MARK: - Actions
 
-  func loadTooltip(_ entry: PortEntry) {
-    guard tooltips[entry.id] == nil else { return }
+  func loadTooltip(_ entry: PortEntry, completion: @escaping @MainActor (String) -> Void) {
     monitor.commandLine(for: entry.pid) { command in
       // Same masking as the log: hovering a row on a screen share shouldn't
       // show the `--api-key=…` its command line was started with.
-      tooltips[entry.id] = PierLog.redact(command)
+      completion(PierLog.redact(command))
     }
   }
 

@@ -37,7 +37,7 @@ struct LogPanelView: View {
     .padding(.bottom, 8)
     .padding(.top, 2)
     .onAppear {
-      guard fixtureLines == nil else { return }
+      guard fixtureLines == nil, active else { return }
       tailer.start(source: source, toolPath: toolPath, cmuxPassword: cmuxPassword)
     }
     .onDisappear { tailer.stop() }

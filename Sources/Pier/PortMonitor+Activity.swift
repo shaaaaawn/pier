@@ -61,12 +61,41 @@ extension PortMonitor {
     return (pid, tokens.joined(separator: " "))
   }
 
-  /// Background activity: docker + apple containers + MCP processes.
+  /// Background activity: docker + apple containers + MCP processes + simulators.
   /// Every section degrades to empty when its CLI is missing or its daemon
   /// is down (non-zero exit → skipped below).
   nonisolated static func collectActivity(
     dockerPath: String?, containerPath: String?, table: ProcessTable, cmux: CmuxSnapshot?,
     commandsOutput: String? = nil, commands: [Int32: String]? = nil
+  ) -> (
+    entries: [ActivityEntry], dockerState: EngineState, dockerFault: DockerControl.Fault?,
+    appleState: EngineState
+  ) {
+    let dockerResult = dockerPath.flatMap { path in
+      ProcessRunner.run(
+        path,
+        ["ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"],
+        timeout: 5)
+    }
+    let appleResult = containerPath.flatMap { path in
+      ProcessRunner.run(path, ["list", "--all"], timeout: 8)
+    }
+    let fullPS =
+      commandsOutput
+      ?? ProcessRunner.run("/bin/ps", ["-axo", "pid=,user=,command="], timeout: 5)?.stdout ?? ""
+    return assembleActivity(
+      dockerInstalled: dockerPath != nil, dockerResult: dockerResult,
+      appleInstalled: containerPath != nil, appleResult: appleResult,
+      table: table, cmux: cmux, fullPS: fullPS, commands: commands)
+  }
+
+  /// Pure assembly over pre-collected engine probe results, so `refresh()` can
+  /// run `docker ps` and `container list` concurrently with `lsof` and `ps`.
+  nonisolated static func assembleActivity(
+    dockerInstalled: Bool, dockerResult: ProcessRunner.Result?,
+    appleInstalled: Bool, appleResult: ProcessRunner.Result?,
+    table: ProcessTable, cmux: CmuxSnapshot?,
+    fullPS: String, commands: [Int32: String]? = nil
   ) -> (
     entries: [ActivityEntry], dockerState: EngineState, dockerFault: DockerControl.Fault?,
     appleState: EngineState
@@ -77,28 +106,20 @@ extension PortMonitor {
     // runs on the refresh queue and the panel reads it on main, which is the
     // race 939846e removed for the engine states themselves.
     var dockerFault: DockerControl.Fault?
-    if let dockerPath {
-      let result = ProcessRunner.run(
-        dockerPath,
-        ["ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"],
-        timeout: 5)
-      dockerState = DockerControl.state(from: result, cliInstalled: true)
-      dockerFault = DockerControl.fault(from: result, cliInstalled: true)
-      if dockerState.isReady, let result {
-        activity += ActivityParser.parseDockerPS(result.stdout)
+    if dockerInstalled {
+      dockerState = DockerControl.state(from: dockerResult, cliInstalled: true)
+      dockerFault = DockerControl.fault(from: dockerResult, cliInstalled: true)
+      if dockerState.isReady, let dockerResult {
+        activity += ActivityParser.parseDockerPS(dockerResult.stdout)
       }
     }
     var appleState = EngineState.cliMissing
-    if let containerPath {
-      let result = ProcessRunner.run(containerPath, ["list", "--all"], timeout: 8)
-      appleState = AppleControl.state(from: result, cliInstalled: true)
-      if appleState.isReady, let result {
-        activity += ActivityParser.parseContainerList(result.stdout)
+    if appleInstalled {
+      appleState = AppleControl.state(from: appleResult, cliInstalled: true)
+      if appleState.isReady, let appleResult {
+        activity += ActivityParser.parseContainerList(appleResult.stdout)
       }
     }
-    let fullPS =
-      commandsOutput
-      ?? ProcessRunner.run("/bin/ps", ["-axo", "pid=,user=,command="], timeout: 5)?.stdout ?? ""
     activity += ActivityParser.mcpEntries(fullPS: fullPS, table: table, cmux: cmux)
     // Free: read off the process table and command lines already in hand.
     activity += SimulatorParser.entries(

@@ -156,9 +156,11 @@ final class MenuBarController: NSObject {
     updateTitle(monitor.tcpCount, unseen: 0)
 
     monitor.$entries
+      .map { entries in entries.filter { $0.proto == .tcp }.count }
+      .removeDuplicates()
       .receive(on: RunLoop.main)
-      .sink { [weak self] entries in
-        self?.portCount = entries.filter { $0.proto == .tcp }.count
+      .sink { [weak self] count in
+        self?.portCount = count
         self?.refreshTitle()
       }
       .store(in: &cancellables)
@@ -186,6 +188,7 @@ final class MenuBarController: NSObject {
       .store(in: &cancellables)
 
     monitor.$unseenEvents
+      .removeDuplicates()
       .receive(on: RunLoop.main)
       .sink { [weak self] unseen in
         self?.unseenEvents = unseen
@@ -344,13 +347,18 @@ final class MenuBarController: NSObject {
   }
 
   func showPanel() {
-    monitor.refresh()
+    // Flip visible before ordering front so SwiftUI remounts the quiesced panel
+    // content before the first frame paints (and `windowVisible.didSet` kicks
+    // off the refresh + disk usage probes in one place).
+    let wasVisible = monitor.windowVisible
+    monitor.windowVisible = true
+    if wasVisible { monitor.refresh() }
     lastAnchorRect = buttonScreenRect() ?? .zero
     panel.setFrame(anchoredFrame(), display: false)
+    panel.contentView?.layoutSubtreeIfNeeded()
     NSApp.activate(ignoringOtherApps: true)
     panel.makeKeyAndOrderFront(nil)
     statusItem.button?.highlight(true)
-    monitor.windowVisible = true
     memory.setActive(true)
     monitor.markEventsSeen()
     installDismissMonitors()

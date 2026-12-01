@@ -45,28 +45,48 @@ enum MonitorAssembly {
     // overlap heavily. Built here and dropped with this call, so a reused pid
     // can never inherit a stale label.
     let labels = CommandLabelCache(commands)
+    // Memoize ancestor chains and libproc terminal lookups per pid for this
+    // refresh: a single process (workerd, Cursor, node) often holds several
+    // ports, and each dev-server entry previously walked its chain 4 times and
+    // re-queried libproc per port.
+    var chainsByPid: [Int32: [ProcessTable.Proc]] = [:]
+    var terminalCache: [Int32: TerminalSessionInfo?] = [:]
+    let readTerminal: (Int32) -> TerminalSessionInfo? = { pid in
+      if let cached = terminalCache[pid] { return cached }
+      let info = probe.terminalInfo(pid)
+      terminalCache[pid] = .some(info)
+      return info
+    }
+    func chain(for pid: Int32) -> [ProcessTable.Proc] {
+      if let cached = chainsByPid[pid] { return cached }
+      let built = table.chain(from: pid)
+      chainsByPid[pid] = built
+      return built
+    }
+
     for i in entries.indices {
+      let entryChain = chain(for: entries[i].pid)
       entries[i].attribution = Attributor.attribute(
         entry: entries[i], table: table, cmux: probe.cmux, labels: labels,
-        terminalInfo: probe.terminalInfo)
+        chain: entryChain, terminalInfo: readTerminal)
       entries[i].usage = table.usage(for: entries[i].pid)
       // Kept alongside the label so the log panel can read that surface's
       // scrollback — the only way a dev server's own output is readable from
       // outside the terminal running it.
       entries[i].cmuxSurfaceRef =
-        probe.cmux?.surfaceHit(chain: table.chain(from: entries[i].pid).map(\.pid))?.ref
+        probe.cmux?.surfaceHit(chain: entryChain.map(\.pid))?.ref
     }
     // Dev servers: one project lookup per directory per refresh — several
     // ports usually share a project.
     var projects: [String: ProjectInfo?] = [:]
     let dev = entries.map { entry in
       DevServers.classify(
-        port: entry.port, chain: table.chain(from: entry.pid), commands: commands,
-        directory: { probe.terminalInfo($0)?.directory },
+        port: entry.port, chain: chain(for: entry.pid), commands: commands,
+        directory: { readTerminal($0)?.directory },
         project: { dir in
           if let cached = projects[dir] { return cached }
           let info = probe.projectInfo(dir)
-          projects[dir] = info
+          projects[dir] = .some(info)
           return info
         })
     }
@@ -74,7 +94,7 @@ enum MonitorAssembly {
       entries[i].dev = server
       if server != nil {
         entries[i].detached = DevServers.isDetached(
-          chain: table.chain(from: entries[i].pid), attribution: entries[i].attribution)
+          chain: chain(for: entries[i].pid), attribution: entries[i].attribution)
       }
     }
     return AssembledPorts(entries: entries, table: table, commands: commands)

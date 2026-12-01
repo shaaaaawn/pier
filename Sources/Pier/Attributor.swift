@@ -242,6 +242,7 @@ enum Attributor {
   static func attribute(
     entry: PortEntry, table: ProcessTable, cmux: CmuxSnapshot?,
     labels: CommandLabelCache,
+    chain precomputedChain: [ProcessTable.Proc]? = nil,
     terminalInfo: (Int32) -> TerminalSessionInfo? = { _ in nil }
   ) -> Attribution {
     let commands = labels.commands
@@ -253,7 +254,7 @@ enum Attributor {
     // means nothing of yours ever lives under these prefixes.
     if let command = commands[entry.pid], isSystemBinary(command) { return .system }
 
-    let chain = table.chain(from: entry.pid)
+    let chain = precomputedChain ?? table.chain(from: entry.pid)
     var harness: String?
     for link in chain {
       if let label = harnessLabel(for: link.name) {
