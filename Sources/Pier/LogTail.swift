@@ -192,6 +192,10 @@ final class LogTailer: ObservableObject {
   /// Incoming stream chunks buffered until the next coalesced flush.
   private var pendingChunks: [String] = []
   private var flushItem: DispatchWorkItem?
+  /// Monotonic token bumped on every `stop()` / `start()` so queued callbacks
+  /// from an older stream or snapshot cannot feed lines into or terminate a
+  /// stopped or replacement session.
+  private(set) var generation: UInt64 = 0
   private var source: LogSource = .unavailable(reason: "")
   private var toolPath: String?
 
@@ -199,6 +203,7 @@ final class LogTailer: ObservableObject {
 
   func start(source: LogSource, toolPath: String?, cmuxPassword: String? = nil) {
     stop()
+    let gen = generation
     self.source = source
     self.toolPath = toolPath
     lines = []
@@ -215,13 +220,15 @@ final class LogTailer: ObservableObject {
     state = .reading
     let environment = source.environment(cmuxPassword: cmuxPassword)
     if source.isStream {
-      startStream(toolPath: toolPath, arguments: source.arguments())
+      startStream(toolPath: toolPath, arguments: source.arguments(), generation: gen)
     } else {
       let arguments = source.arguments()
-      readSnapshot(toolPath: toolPath, arguments: arguments, environment: environment)
+      readSnapshot(
+        toolPath: toolPath, arguments: arguments, environment: environment, generation: gen)
       let timer = Timer(timeInterval: source.pollInterval, repeats: true) { [weak self] _ in
         Task { @MainActor in
-          self?.readSnapshot(toolPath: toolPath, arguments: arguments, environment: environment)
+          self?.readSnapshot(
+            toolPath: toolPath, arguments: arguments, environment: environment, generation: gen)
         }
       }
       RunLoop.main.add(timer, forMode: .common)
@@ -230,6 +237,7 @@ final class LogTailer: ObservableObject {
   }
 
   func stop() {
+    generation &+= 1
     pollTimer?.invalidate()
     pollTimer = nil
     flushItem?.cancel()
@@ -250,7 +258,7 @@ final class LogTailer: ObservableObject {
 
   // MARK: - Reading
 
-  private func startStream(toolPath: String, arguments: [String]) {
+  private func startStream(toolPath: String, arguments: [String], generation gen: UInt64) {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: toolPath)
     task.arguments = arguments
@@ -262,11 +270,11 @@ final class LogTailer: ObservableObject {
     pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
       let data = handle.availableData
       guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-      Task { @MainActor in self?.enqueueChunk(chunk) }
+      Task { @MainActor in self?.enqueueChunk(chunk, generation: gen) }
     }
     task.terminationHandler = { [weak self] _ in
       Task { @MainActor in
-        self?.finishStream()
+        self?.finishStream(generation: gen)
       }
     }
     do {
@@ -277,9 +285,10 @@ final class LogTailer: ObservableObject {
     }
   }
 
-  private func finishStream() {
+  func finishStream(generation expected: UInt64) {
+    guard expected == generation else { return }
     process?.standardOutput.flatMap { $0 as? Pipe }?.fileHandleForReading.readabilityHandler = nil
-    flushPendingChunks()
+    flushPendingChunks(generation: expected)
     if !carry.isEmpty {
       append([LogText.stripANSI(carry)])
       carry = ""
@@ -295,19 +304,23 @@ final class LogTailer: ObservableObject {
   }
 
   /// Buffer a raw stream chunk and schedule a coalesced flush onto `@Published
-  /// lines`, capping UI redraws at ~20 Hz under heavy log output.
-  func enqueueChunk(_ chunk: String) {
+  /// lines`, capping UI redraws at ~20 Hz under heavy log output. Drops chunks
+  /// from an earlier generation (queued before `stop()`).
+  func enqueueChunk(_ chunk: String, generation expected: UInt64? = nil) {
+    let activeGen = expected ?? generation
+    guard activeGen == generation else { return }
     pendingChunks.append(chunk)
     guard flushItem == nil else { return }
     let item = DispatchWorkItem { [weak self] in
-      MainActor.assumeIsolated { self?.flushPendingChunks() }
+      MainActor.assumeIsolated { self?.flushPendingChunks(generation: activeGen) }
     }
     flushItem = item
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.streamCoalesceInterval, execute: item)
   }
 
   /// Drain all buffered stream chunks in a single `@Published` mutation.
-  func flushPendingChunks() {
+  func flushPendingChunks(generation expected: UInt64? = nil) {
+    if let expected, expected != generation { return }
     flushItem?.cancel()
     flushItem = nil
     guard !pendingChunks.isEmpty else { return }
@@ -326,7 +339,7 @@ final class LogTailer: ObservableObject {
   /// Apply a parsed snapshot, skipping `@Published` mutation when the lines
   /// are unchanged so an idle container or terminal does not redraw every 2 s.
   func applySnapshot(lines fresh: [String], exitCode: Int32) {
-    let next = Array(fresh.suffix(LogText.cap))
+    let next = fresh.count > LogText.cap ? Array(fresh.suffix(LogText.cap)) : fresh
     if self.lines != next { self.lines = next }
     let nextState: State =
       self.lines.isEmpty
@@ -336,16 +349,25 @@ final class LogTailer: ObservableObject {
   }
 
   private func readSnapshot(
-    toolPath: String, arguments: [String], environment: [String: String] = [:]
+    toolPath: String, arguments: [String], environment: [String: String] = [:],
+    generation expected: UInt64
   ) {
     let source = self.source
     // Weak from the outermost closure: a weak capture only in the inner Task
     // still let the dispatch block hold the tailer strongly for the whole run.
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let result = ProcessRunner.run(toolPath, arguments, timeout: 8, environment: environment)
+      let parsed: [String]? = result.map { res in
+        let text = res.stdout.isEmpty ? res.stderr : res.stdout
+        // Split, drop leading blanks, and cap to `LogText.cap` off the main
+        // thread so large Terminal scrollbacks never copy or regex-strip on main.
+        let nonBlank = text.components(separatedBy: "\n")
+          .drop(while: { LogText.stripANSI($0).trimmingCharacters(in: .whitespaces).isEmpty })
+        return nonBlank.suffix(LogText.cap).map(LogText.stripANSI)
+      }
       Task { @MainActor [weak self] in
-        guard let self, self.source == source else { return }
-        guard let result else {
+        guard let self, self.generation == expected, self.source == source else { return }
+        guard let result, let capped = parsed else {
           self.state = .ended("could not run the CLI")
           return
         }
@@ -356,12 +378,8 @@ final class LogTailer: ObservableObject {
           self.state = .ended(reason)
           return
         }
-        let text = result.stdout.isEmpty ? result.stderr : result.stdout
-        let fresh = text.components(separatedBy: "\n")
-          .map(LogText.stripANSI)
-          .drop(while: { $0.trimmingCharacters(in: .whitespaces).isEmpty })
         // Snapshots replace rather than append — the source is the current view.
-        self.applySnapshot(lines: Array(fresh), exitCode: result.exitCode)
+        self.applySnapshot(lines: capped, exitCode: result.exitCode)
       }
     }
   }

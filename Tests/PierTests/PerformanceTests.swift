@@ -23,18 +23,29 @@ final class PerformanceTests: XCTestCase {
     XCTAssertTrue(controller.isSuspended)
     XCTAssertEqual(controller.state, .idle)
     XCTAssertEqual(controller.lastURL, target, "lastURL must survive suspend so reopen can reload")
+    let blanking = controller.blankingNavigation
 
-    // about:blank finishing after suspend must not flip state back to .loaded.
-    controller.webView(controller.webView, didFinish: nil)
+    // about:blank finishing while suspended must not flip state back to .loaded.
+    controller.webView(controller.webView, didFinish: blanking)
     XCTAssertEqual(controller.state, .idle)
 
     // Idempotent when already suspended.
     controller.suspend()
     XCTAssertTrue(controller.isSuspended)
 
+    // Fast close/reopen race: resume starts a new real load, then the late
+    // about:blank navigation finishes — it must NOT mark the new load `.loaded`.
     controller.resume()
     XCTAssertFalse(controller.isSuspended)
     XCTAssertEqual(controller.state, .loading)
+    controller.webView(controller.webView, didFinish: blanking)
+    XCTAssertEqual(
+      controller.state, .loading,
+      "late about:blank completion must not falsely complete the resumed preview load")
+
+    // Only the active navigation completing marks the preview `.loaded`.
+    controller.webView(controller.webView, didFinish: controller.activeNavigation)
+    XCTAssertEqual(controller.state, .loaded)
   }
 
   // MARK: - Closed-panel quiescing
@@ -199,7 +210,11 @@ final class PerformanceTests: XCTestCase {
   func testLogTailerCoalescesStreamChunksIntoOnePublish() {
     let tailer = LogTailer()
     var emissions = 0
-    let cancellable = tailer.objectWillChange.sink { emissions += 1 }
+    let flushed = expectation(description: "scheduled coalesced flush runs on main queue")
+    let cancellable = tailer.objectWillChange.sink {
+      emissions += 1
+      flushed.fulfill()
+    }
     defer { cancellable.cancel() }
 
     tailer.enqueueChunk("line 1\n")
@@ -208,9 +223,37 @@ final class PerformanceTests: XCTestCase {
     XCTAssertTrue(tailer.lines.isEmpty, "chunks stay buffered until the coalesced flush")
     XCTAssertEqual(emissions, 0)
 
-    tailer.flushPendingChunks()
+    // Exercise the real scheduled DispatchQueue.main.asyncAfter coalescing path.
+    wait(for: [flushed], timeout: 1.0)
     XCTAssertEqual(tailer.lines, ["line 1", "line 2", "line 3"])
     XCTAssertEqual(emissions, 1, "all buffered chunks should publish in a single update")
+  }
+
+  @MainActor
+  func testLogTailerIgnoresStaleCallbacksAfterStop() {
+    let tailer = LogTailer()
+    let oldGeneration = tailer.generation
+    tailer.applySnapshot(lines: ["initial"], exitCode: 0)
+    XCTAssertEqual(tailer.state, .reading)
+
+    // Stopping bumps the generation token so queued tasks from the old stream
+    // cannot re-arm the flush timer or corrupt a subsequent session.
+    tailer.stop()
+    XCTAssertNotEqual(tailer.generation, oldGeneration)
+
+    var emissions = 0
+    let cancellable = tailer.objectWillChange.sink { emissions += 1 }
+    defer { cancellable.cancel() }
+
+    tailer.enqueueChunk("stale chunk\n", generation: oldGeneration)
+    tailer.finishStream(generation: oldGeneration)
+    tailer.flushPendingChunks(generation: oldGeneration)
+
+    // Give the coalescing interval a chance to fire if a timer had been armed.
+    RunLoop.current.run(until: Date().addingTimeInterval(LogTailer.streamCoalesceInterval * 2))
+    XCTAssertEqual(tailer.lines, ["initial"])
+    XCTAssertEqual(tailer.state, .idle)
+    XCTAssertEqual(emissions, 0, "stale callbacks must neither buffer nor schedule flushes")
   }
 
   @MainActor

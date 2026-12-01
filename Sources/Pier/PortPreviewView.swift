@@ -17,6 +17,14 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
   /// True while the panel is closed and the webview has been unloaded to
   /// `about:blank` so offscreen JS/WebGL/HMR stops burning CPU.
   private(set) var isSuspended = false
+  /// The navigation for the latest `load(_:)`, cleared once it settles or on
+  /// `suspend()`. Used to ignore callbacks from earlier navigations.
+  private(set) var activeNavigation: WKNavigation?
+  /// The `about:blank` navigation started by `suspend()`. A fast close/reopen
+  /// can deliver its `didFinish` *after* `resume()` has cleared `isSuspended`
+  /// and started a new load; tracking it prevents it from falsely marking the
+  /// resumed preview `.loaded`.
+  private(set) var blankingNavigation: WKNavigation?
   /// Non-persistent store: a previewed dev server's cookies, localStorage and
   /// caches would otherwise be written into Pier's container and outlive the
   /// preview. Nothing a preview loads should survive it.
@@ -42,7 +50,7 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
     expected = url
     state = .loading
     scheduleTimeout()
-    webView.load(URLRequest(url: url))
+    activeNavigation = webView.load(URLRequest(url: url))
   }
 
   func reload() {
@@ -58,8 +66,9 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
     isSuspended = true
     timeoutItem?.cancel()
     timeoutItem = nil
+    activeNavigation = nil
     webView.stopLoading()
-    webView.loadHTMLString("", baseURL: nil)
+    blankingNavigation = webView.loadHTMLString("", baseURL: nil)
     state = .idle
   }
 
@@ -93,6 +102,7 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
     timeoutItem?.cancel()
     let item = DispatchWorkItem { [weak self] in
       guard let self, self.state == .loading else { return }
+      self.activeNavigation = nil
       self.webView.stopLoading()
       self.state = .failed("Timed out after \(Int(Self.timeout))s")
     }
@@ -100,9 +110,22 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout, execute: item)
   }
 
-  private func fail(_ error: Error) {
+  private func shouldIgnore(_ navigation: WKNavigation?) -> Bool {
+    if isSuspended { return true }
+    if let blanking = blankingNavigation, let navigation, navigation === blanking {
+      blankingNavigation = nil
+      return true
+    }
+    if let active = activeNavigation, let navigation, navigation !== active {
+      return true
+    }
+    return false
+  }
+
+  private func fail(_ error: Error, navigation: WKNavigation?) {
     // stopLoading() (timeout, reload race, suspend) surfaces as a cancelled error.
-    if isSuspended || (error as NSError).code == NSURLErrorCancelled { return }
+    if shouldIgnore(navigation) || (error as NSError).code == NSURLErrorCancelled { return }
+    if let active = activeNavigation, navigation === active { activeNavigation = nil }
     timeoutItem?.cancel()
     state = .failed(error.localizedDescription)
   }
@@ -134,7 +157,8 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    guard !isSuspended else { return }
+    guard !shouldIgnore(navigation) else { return }
+    if let active = activeNavigation, navigation === active { activeNavigation = nil }
     timeoutItem?.cancel()
     state = .loaded
   }
@@ -143,11 +167,11 @@ final class PreviewController: NSObject, ObservableObject, WKNavigationDelegate 
     _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
     withError error: Error
   ) {
-    fail(error)
+    fail(error, navigation: navigation)
   }
 
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-    fail(error)
+    fail(error, navigation: navigation)
   }
 }
 
