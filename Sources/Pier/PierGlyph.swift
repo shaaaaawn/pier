@@ -9,6 +9,10 @@ import AppKit
 /// colour — dark on a light bar, light on a dark one, tinted while the panel
 /// is open. Geometry is on a 16-unit grid; `size` scales it.
 enum PierGlyph {
+  /// Cached 16pt header glyph so `PortListView.header` does not allocate a new
+  /// `NSImage` on every body evaluation.
+  @MainActor static let cached: NSImage = image()
+
   static func image(size: CGFloat = 16) -> NSImage {
     let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
       let u = rect.width / 16

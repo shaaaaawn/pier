@@ -35,7 +35,10 @@ final class PortMonitor: ObservableObject {
   /// Heaviest CPU users by name, from the refresh's own `ps` table — the
   /// "who's making it hot" line in the CPU glance's tooltip.
   @Published private(set) var busiest: [BusyProcess] = []
-  @Published private(set) var isRefreshing = false
+  /// Deliberately NOT `@Published`: no view reads it, and toggling a published
+  /// flag at the start of every refresh fired `objectWillChange` and rebuilt
+  /// `PortListView` before any new data had even arrived.
+  private(set) var isRefreshing = false
 
   /// Fast polling while the menu bar window is open, slow in the background.
   /// Published so views that do work while open (the log drawer) can stop.
@@ -59,11 +62,11 @@ final class PortMonitor: ObservableObject {
   private var timer: Timer?
   /// Internal, not private: read by `commandLine(for:)` in +Actions.
   var commandCache: [Int32: String] = [:]
-  /// The cmux socket password as of the last refresh. Cached so the log
-  /// drawer's view doesn't re-read and re-parse `cmux.json` on every body
-  /// evaluation — a file read on the main thread, several times a second
-  /// while the drawer is open.
+  /// The cmux socket password and configured mode as of the last refresh.
+  /// Cached so neither the log drawer nor the access-denied banner re-reads
+  /// and re-parses `cmux.json` on the main thread during body evaluation.
   var cmuxPassword: String?
+  var cmuxConfiguredMode: String?
   let cmuxPath: String?
   let dockerPath: String?
   /// Remembers each tunnel's public address across refreshes.
@@ -154,10 +157,16 @@ final class PortMonitor: ObservableObject {
     guard !isRefreshing else { return }
     isRefreshing = true
     let cmuxPath = self.cmuxPath
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      // The four probes are independent, so they run concurrently and the
-      // refresh takes as long as its slowest probe instead of their sum —
-      // lsof alone can take ~500 ms, and the panel-open cadence is 5 s.
+    let dockerPath = self.dockerPath
+    let containerPath = self.containerPath
+    // Background refreshes while the panel is closed run at `.utility` so
+    // macOS can schedule them on efficiency cores instead of waking P-cores.
+    let qos: DispatchQoS.QoSClass = windowVisible ? .userInitiated : .utility
+    let queue = DispatchQueue.global(qos: qos)
+    queue.async { [weak self] in
+      // All external probes are independent, so they run concurrently under
+      // one DispatchGroup (including Docker and Apple container) and the
+      // refresh takes as long as its slowest probe instead of their sum.
       // Each writes only its own box; the group joins them before any is
       // read, so the assembly below stays deterministic.
       let group = DispatchGroup()
@@ -165,13 +174,16 @@ final class PortMonitor: ObservableObject {
       let psBox = ProbeResult<ProcessRunner.Result>()
       let fullPSBox = ProbeResult<ProcessRunner.Result>()
       let cmuxBox = ProbeResult<(snapshot: CmuxSnapshot?, status: CmuxStatus)>()
-      // Read once per refresh: it feeds the cmux probe's environment here and
-      // the log drawer's copy below, instead of the view re-reading (and
-      // re-parsing) the config file on every body evaluation.
-      let cmuxPassword = CmuxAccess.socketPassword()
+      let dockerBox = ProbeResult<ProcessRunner.Result?>()
+      let appleBox = ProbeResult<ProcessRunner.Result?>()
+      // Read once per refresh: feeds cmux auth, the log drawer, and the
+      // access-denied banner without touching disk on the main thread.
+      let cmuxConfig = CmuxAccess.readConfig()
+      let cmuxPassword = cmuxConfig.password
+      let cmuxConfiguredMode = cmuxConfig.mode
 
       group.enter()
-      DispatchQueue.global(qos: .userInitiated).async {
+      queue.async {
         // One lsof for both protocols: each call walks every process's file
         // table, so two calls cost twice as much for the same rows.
         socketsBox.value = ProcessRunner.run(
@@ -179,17 +191,16 @@ final class PortMonitor: ObservableObject {
         group.leave()
       }
       group.enter()
-      DispatchQueue.global(qos: .userInitiated).async {
+      queue.async {
         // %cpu + rss ride along on the existing chain probe — no extra process.
         psBox.value = ProcessRunner.run(
           "/bin/ps", ["-axo", "pid=,ppid=,%cpu=,rss=,ucomm="], timeout: 5)
         group.leave()
       }
       group.enter()
-      DispatchQueue.global(qos: .userInitiated).async {
-        // Full command lines: shared by MCP detection and by path-based
-        // harness attribution (a `node <path>/cli.js` harness is invisible
-        // to ucomm).
+      queue.async {
+        // Full command lines: shared by MCP detection, path-based harness
+        // attribution, and hover tooltips.
         fullPSBox.value = ProcessRunner.run(
           "/bin/ps", ["-axo", "pid=,user=,command="], timeout: 5)
         group.leave()
@@ -199,7 +210,7 @@ final class PortMonitor: ObservableObject {
       // like cmux isn't installed.
       if let cmuxPath {
         group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
+        queue.async {
           var snapshot: CmuxSnapshot?
           let result = ProcessRunner.run(
             cmuxPath, CmuxAccess.arguments(), timeout: 3,
@@ -209,6 +220,23 @@ final class PortMonitor: ObservableObject {
             return snapshot?.workspaceTitles.count ?? 0
           }
           cmuxBox.value = (snapshot, status)
+          group.leave()
+        }
+      }
+      if let dockerPath {
+        group.enter()
+        queue.async {
+          dockerBox.value = ProcessRunner.run(
+            dockerPath,
+            ["ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"],
+            timeout: 5)
+          group.leave()
+        }
+      }
+      if let containerPath {
+        group.enter()
+        queue.async {
+          appleBox.value = ProcessRunner.run(containerPath, ["list", "--all"], timeout: 8)
           group.leave()
         }
       }
@@ -250,36 +278,49 @@ final class PortMonitor: ObservableObject {
       }
       let table = assembled.table
 
-      let activitySnapshot = Self.collectActivity(
-        dockerPath: self?.dockerPath, containerPath: self?.containerPath,
-        table: table, cmux: cmux, commandsOutput: fullPS, commands: assembled.commands)
+      let activitySnapshot = Self.assembleActivity(
+        dockerInstalled: dockerPath != nil, dockerResult: dockerBox.value ?? nil,
+        appleInstalled: containerPath != nil, appleResult: appleBox.value ?? nil,
+        table: table, cmux: cmux, fullPS: fullPS, commands: assembled.commands)
       let activity = activitySnapshot.entries
 
       let readings = MonitorAssembly.cpuReadings(
         entries: entries, activity: activity, table: table)
       let busiest = table.busiest()
+      // Seed hover-tooltip cache from the command lines we already collected
+      // for the active port pids so hovering a row never spawns `ps -p`.
+      var portCommands: [Int32: String] = [:]
+      for entry in entries {
+        if let cmd = assembled.commands[entry.pid], !cmd.isEmpty {
+          portCommands[entry.pid] = cmd
+        }
+      }
 
       DispatchQueue.main.async {
         guard let self else { return }
         self.entries = entries
         self.activity = activity
         self.cmuxPassword = cmuxPassword
-        // Tooltips cache per pid; a machine that churns dev servers would
-        // otherwise accumulate command lines for thousands of dead pids.
-        self.commandCache = self.commandCache.filter { table.byPid[$0.key] != nil }
+        self.cmuxConfiguredMode = cmuxConfiguredMode
+        // Tooltips cache per pid; prune dead pids and seed current listeners.
+        var nextCache = self.commandCache.filter { table.byPid[$0.key] != nil }
+        for (pid, cmd) in portCommands { nextCache[pid] = cmd }
+        self.commandCache = nextCache
         if self.busiest != busiest { self.busiest = busiest }
-        self.cmuxStatus = cmuxStatus
+        if self.cmuxStatus != cmuxStatus { self.cmuxStatus = cmuxStatus }
         // Only transitions are logged — a per-refresh line would bury the
         // interesting events under one entry every 5 seconds.
         if self.dockerState != activitySnapshot.dockerState {
           PierLog.shared.log("docker engine: \(self.dockerState) → \(activitySnapshot.dockerState)")
+          self.dockerState = activitySnapshot.dockerState
         }
         if self.appleState != activitySnapshot.appleState {
           PierLog.shared.log("apple engine: \(self.appleState) → \(activitySnapshot.appleState)")
+          self.appleState = activitySnapshot.appleState
         }
-        self.dockerState = activitySnapshot.dockerState
-        self.dockerFault = activitySnapshot.dockerFault
-        self.appleState = activitySnapshot.appleState
+        if self.dockerFault != activitySnapshot.dockerFault {
+          self.dockerFault = activitySnapshot.dockerFault
+        }
         self.history.record(readings)
         let now = Date()
         // An engine that stopped answering hides its containers; it doesn't stop them.

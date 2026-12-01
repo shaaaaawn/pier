@@ -85,12 +85,31 @@ extension PortMonitor {
       bucketsByTitle[title]![key]!.append(entry)
     }
 
-    return
+    // Precompute activity scores once per entry rather than inside O(n log n)
+    // sort comparators (each score walks `webProcesses` and `series.max()`).
+    var scoresByID: [String: Double] = [:]
+    if sort == .activity {
+      scoresByID.reserveCapacity(entries.count)
+      for entry in entries {
+        scoresByID[entry.id] = ActivityRank.score(entry, series: history.series(for: entry.pid))
+      }
+    }
+    func areInOrder(_ a: PortEntry, _ b: PortEntry) -> Bool {
+      if sort == .activity {
+        let left = scoresByID[a.id] ?? 0
+        let right = scoresByID[b.id] ?? 0
+        if left != right { return left > right }
+        if a.port != b.port { return a.port < b.port }
+        return a.id < b.id
+      }
+      return ActivityRank.areInOrder(a, b, sort: sort, history: history)
+    }
+
+    let groups: [(group: PortGroup, topScore: Double)] =
       groupOrder
-      .map { title -> PortGroup in
+      .compactMap { title -> (PortGroup, Double)? in
         let rows: [PortRow] = bucketOrderByTitle[title]!.compactMap { key in
-          let bucket = bucketsByTitle[title]![key]!
-            .sorted { ActivityRank.areInOrder($0, $1, sort: sort, history: history) }
+          let bucket = bucketsByTitle[title]![key]!.sorted(by: areInOrder)
           let visible = query.isEmpty ? bucket : bucket.filter { $0.matches(query) }
           guard !visible.isEmpty else { return nil }
           return PortRow(
@@ -99,31 +118,30 @@ extension PortMonitor {
             autoExpanded: !query.isEmpty && visible.count < bucket.count
           )
         }
-        .sorted { ActivityRank.areInOrder($0.primary, $1.primary, sort: sort, history: history) }
-        return PortGroup(
+        .sorted { areInOrder($0.primary, $1.primary) }
+        guard !rows.isEmpty else { return nil }
+        let group = PortGroup(
           title: title, rank: rankByTitle[title] ?? 1, rows: rows, isProject: byProject)
+        let topScore =
+          sort == .activity
+          ? (rows.lazy.map { scoresByID[$0.primary.id] ?? 0 }.max() ?? 0)
+          : 0
+        return (group, topScore)
       }
-      .filter { !$0.rows.isEmpty }
       .sorted { a, b in
         // Activity mode floats the section holding the most interesting
         // listener; otherwise the semantic order (agents, Other, System) holds.
         // System stays pinned last either way — it's never the answer to "what
         // am I running?", however busy it gets.
-        if sort == .activity, a.rank != Attribution.system.groupRank,
-          b.rank != Attribution.system.groupRank
+        if sort == .activity, a.group.rank != Attribution.system.groupRank,
+          b.group.rank != Attribution.system.groupRank,
+          a.topScore != b.topScore
         {
-          let left =
-            a.rows.map {
-              ActivityRank.score($0.primary, series: history.series(for: $0.primary.pid))
-            }.max() ?? 0
-          let right =
-            b.rows.map {
-              ActivityRank.score($0.primary, series: history.series(for: $0.primary.pid))
-            }.max() ?? 0
-          if left != right { return left > right }
+          return a.topScore > b.topScore
         }
-        return (a.rank, a.title) < (b.rank, b.title)
+        return (a.group.rank, a.group.title) < (b.group.rank, b.group.title)
       }
+    return groups.map(\.group)
   }
 
   func groups(matching query: String) -> [PortGroup] {

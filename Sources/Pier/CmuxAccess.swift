@@ -19,18 +19,28 @@ enum CmuxStatus: Equatable {
 
   /// One-line explanation for the panel, nil when there's nothing to say.
   var hint: String? {
+    hint(configuredMode: CmuxAccess.configuredMode())
+  }
+
+  /// Same explanation using a pre-read `configuredMode`, so views never touch
+  /// `~/.config/cmux/cmux.json` on the main thread during `body` evaluation.
+  func hint(configuredMode: String?) -> String? {
     switch self {
     case .notInstalled, .notRunning, .connected: return nil
     case .accessDenied:
-      return CmuxAccess.deniedHint(configuredMode: CmuxAccess.configuredMode())
+      return CmuxAccess.deniedHint(configuredMode: configuredMode)
     case .failed(let why): return "cmux unavailable — \(why)"
     }
   }
 
   var detail: String? {
+    detail(configuredMode: CmuxAccess.configuredMode())
+  }
+
+  func detail(configuredMode: String?) -> String? {
     switch self {
     case .accessDenied:
-      return CmuxAccess.deniedDetail(configuredMode: CmuxAccess.configuredMode())
+      return CmuxAccess.deniedDetail(configuredMode: configuredMode)
     case .failed(let why): return why
     case .notInstalled, .notRunning, .connected: return nil
     }
@@ -144,17 +154,26 @@ enum CmuxAccess {
       """
   }
 
+  /// Read both config fields in one file pass — used off-main by `refresh()`
+  /// so neither the log drawer nor the access-denied banner ever reads
+  /// `cmux.json` on the main thread.
+  static func readConfig() -> (mode: String?, password: String?) {
+    guard let text = try? String(contentsOfFile: configPath, encoding: .utf8) else {
+      return (nil, nil)
+    }
+    let parsed = parseConfig(text)
+    let password = (parsed.password?.isEmpty ?? true) ? nil : parsed.password
+    return (parsed.mode, password)
+  }
+
   /// `socketControlMode` as written in the config file (not what the running
   /// cmux is honoring — those can differ until it restarts).
   static func configuredMode() -> String? {
-    guard let text = try? String(contentsOfFile: configPath, encoding: .utf8) else { return nil }
-    return parseConfig(text).mode
+    readConfig().mode
   }
 
   static func socketPassword() -> String? {
-    guard let text = try? String(contentsOfFile: configPath, encoding: .utf8) else { return nil }
-    let password = parseConfig(text).password
-    return (password?.isEmpty ?? true) ? nil : password
+    readConfig().password
   }
 
   /// The socket password's environment variable. cmux checks `--password`

@@ -36,7 +36,6 @@ struct PortListView: View {
   /// nothing" with no way to escalate.
   @State var pending: PendingConfirmation?
   @State var copiedID: String?
-  @State var tooltips: [String: String] = [:]
   /// The one expanded row and what it's showing (nil = all collapsed).
   @State var expanded: RowExpansion?
 
@@ -51,10 +50,34 @@ struct PortListView: View {
   }
   /// Manually expanded clusters (search-filtered ones auto-expand).
   @State var expandedClusters: Set<String> = []
-  /// Row currently hovered — reveals its action buttons.
-  @State var hoveredRowID: String?
   /// Events view replaces the list — what started and stopped, and who did it.
   @State var showEvents = false
+
+  /// True while live views, relative-date timers, and previews should stay
+  /// mounted. `orderOut` does not quiesce SwiftUI: leaving the panel body
+  /// mounted while hidden keeps any expanded `WKWebView` executing JS/WebGL/HMR
+  /// offscreen and rebuilds the whole list on every 30s background refresh.
+  ///
+  /// Fixture PNG renders leave `windowVisible` false so they stay hermetic
+  /// (and have `forcedState == nil`); `--probe-idle-cpu` sets `forcedState`
+  /// and toggles `windowVisible` to grade the real close path.
+  var isPanelActive: Bool {
+    Self.isPanelActive(
+      windowVisible: monitor.windowVisible,
+      isFixture: monitor.isFixture,
+      forcedState: PreviewIdleState.forcedState,
+      forcedPanelVisible: PreviewIdleState.forcedPanelVisible)
+  }
+
+  nonisolated static func isPanelActive(
+    windowVisible: Bool, isFixture: Bool,
+    forcedState: PreviewController.LoadState? = nil,
+    forcedPanelVisible: Bool? = nil
+  ) -> Bool {
+    if let forced = forcedPanelVisible { return forced }
+    if isFixture && forcedState == nil { return true }
+    return windowVisible
+  }
 
   var filter: PierFilter {
     PierFilter.stored(filterRaw)
@@ -72,21 +95,12 @@ struct PortListView: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
-      header
-      if showEvents {
-        Divider().opacity(0.5)
-        eventFeed
+    Group {
+      if isPanelActive {
+        panelBody
       } else {
-        searchField
-        filterBar
-        cmuxBanner
-        detachedBanner
-        Divider().opacity(0.5)
-        content
+        Color.clear
       }
-      Divider().opacity(0.5)
-      footer
     }
     // Fills whatever the panel window is — the window owns the size so a
     // resize drag doesn't fight SwiftUI's idea of it.
@@ -261,13 +275,53 @@ struct PortListView: View {
     ResizeHandle(axes: .verticalOnly).frame(height: 6)
   }
 
+  /// Computed once per render pass so `header` (the "N shown" count),
+  /// `content`, and rows share one grouping/sort pass, one `watchedPorts`
+  /// parse, and at most one `LAN.ipv4()` `getifaddrs` call instead of repeating
+  /// them per row.
+  var panelBody: some View {
+    let groups =
+      showEvents
+      ? []
+      : monitor.groups(matching: search, filter: filter, hideSystem: hideSystem, sort: sort)
+    let activityGroups = showEvents ? [] : monitor.activityGroups(matching: search, filter: filter)
+    let shown =
+      groups.reduce(0) { $0 + $1.entryCount }
+      + activityGroups.reduce(0) { $0 + $1.entryCount }
+    let watchedPorts = showEvents ? Set<Int>() : HiddenPorts.parse(watchedPortsText)
+    let hasLAN =
+      !showEvents
+      && groups.contains { group in
+        group.rows.contains { row in row.entries.contains(where: \.isOnLAN) }
+      }
+    let lanIP = hasLAN ? LAN.ipv4() : nil
+    return VStack(spacing: 0) {
+      header(visibleCount: shown)
+      if showEvents {
+        Divider().opacity(0.5)
+        eventFeed
+      } else {
+        searchField
+        filterBar
+        cmuxBanner
+        detachedBanner
+        Divider().opacity(0.5)
+        content(
+          groups: groups, activityGroups: activityGroups,
+          watchedPorts: watchedPorts, lanIP: lanIP)
+      }
+      Divider().opacity(0.5)
+      footer
+    }
+  }
+
   // MARK: - Content
 
-  var content: some View {
-    let groups = monitor.groups(
-      matching: search, filter: filter, hideSystem: hideSystem, sort: sort)
-    let activityGroups = monitor.activityGroups(matching: search, filter: filter)
-    return ScrollView {
+  func content(
+    groups: [PortGroup], activityGroups: [ActivityGroup],
+    watchedPorts: Set<Int>, lanIP: String?
+  ) -> some View {
+    ScrollView {
       if groups.isEmpty && activityGroups.isEmpty {
         Text(search.isEmpty ? "No listening ports" : "No matches")
           .font(.system(size: 12))
@@ -288,7 +342,8 @@ struct PortListView: View {
               groupHeader(group)
               if !collapsed.contains(group.id) {
                 ForEach(group.rows) { row in
-                  rowView(row, groupTitle: group.title)
+                  rowView(
+                    row, groupTitle: group.title, watchedPorts: watchedPorts, lanIP: lanIP)
                 }
               }
             case .activity(let group):
@@ -445,5 +500,28 @@ struct Monogram: View {
           .foregroundStyle(.secondary)
       )
       .frame(width: size, height: size)
+  }
+}
+
+/// Keeps row hover (and optional lazy tooltip) state local to one row so
+/// moving the pointer across the list redraws only that row instead of
+/// invalidating the whole `PortListView` and re-running grouping/sorting.
+struct HoverableRow<Content: View>: View {
+  var loadTooltip: ((@escaping @MainActor (String) -> Void) -> Void)?
+  @ViewBuilder let content: (_ isHovered: Bool, _ tooltip: String) -> Content
+
+  @State private var isHovered = false
+  @State private var tooltip = ""
+  @State private var didLoadTooltip = false
+
+  var body: some View {
+    content(isHovered, tooltip)
+      .onHover { hovering in
+        isHovered = hovering
+        if hovering, !didLoadTooltip, let loadTooltip {
+          didLoadTooltip = true
+          loadTooltip { tooltip = $0 }
+        }
+      }
   }
 }

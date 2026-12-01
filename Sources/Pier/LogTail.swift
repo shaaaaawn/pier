@@ -151,11 +151,16 @@ enum LogText {
     return result
   }
 
+  private static let ansiRegex = try? NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[a-zA-Z]")
+
   /// Strip ANSI escape sequences — cmux scrollback is a rendered terminal, so it
   /// arrives full of cursor and color codes that would otherwise show as noise.
+  /// Fast-paths plain lines with a byte scan so lines without ESC (0x1B) never
+  /// bridge to NSString/ICU regex.
   static func stripANSI(_ line: String) -> String {
-    line.replacingOccurrences(
-      of: "\u{1B}\\[[0-9;?]*[a-zA-Z]", with: "", options: .regularExpression)
+    guard line.utf8.contains(0x1B), let regex = ansiRegex else { return line }
+    return regex.stringByReplacingMatches(
+      in: line, range: NSRange(line.startIndex..., in: line), withTemplate: "")
   }
 }
 
@@ -176,10 +181,21 @@ final class LogTailer: ObservableObject {
   @Published private(set) var firstLineNumber = 0
   @Published private(set) var state: State = .idle
 
+  /// Coalescing window for live stream chunks so a chatty container cannot
+  /// trigger hundreds of SwiftUI updates and scroll animations per second.
+  static let streamCoalesceInterval: TimeInterval = 0.05
+
   private var process: Process?
   private var pollTimer: Timer?
   /// Partial trailing line held between reads (a pipe chunk splits anywhere).
   private var carry = ""
+  /// Incoming stream chunks buffered until the next coalesced flush.
+  private var pendingChunks: [String] = []
+  private var flushItem: DispatchWorkItem?
+  /// Monotonic token bumped on every `stop()` / `start()` so queued callbacks
+  /// from an older stream or snapshot cannot feed lines into or terminate a
+  /// stopped or replacement session.
+  private(set) var generation: UInt64 = 0
   private var source: LogSource = .unavailable(reason: "")
   private var toolPath: String?
 
@@ -187,6 +203,7 @@ final class LogTailer: ObservableObject {
 
   func start(source: LogSource, toolPath: String?, cmuxPassword: String? = nil) {
     stop()
+    let gen = generation
     self.source = source
     self.toolPath = toolPath
     lines = []
@@ -203,13 +220,15 @@ final class LogTailer: ObservableObject {
     state = .reading
     let environment = source.environment(cmuxPassword: cmuxPassword)
     if source.isStream {
-      startStream(toolPath: toolPath, arguments: source.arguments())
+      startStream(toolPath: toolPath, arguments: source.arguments(), generation: gen)
     } else {
       let arguments = source.arguments()
-      readSnapshot(toolPath: toolPath, arguments: arguments, environment: environment)
+      readSnapshot(
+        toolPath: toolPath, arguments: arguments, environment: environment, generation: gen)
       let timer = Timer(timeInterval: source.pollInterval, repeats: true) { [weak self] _ in
         Task { @MainActor in
-          self?.readSnapshot(toolPath: toolPath, arguments: arguments, environment: environment)
+          self?.readSnapshot(
+            toolPath: toolPath, arguments: arguments, environment: environment, generation: gen)
         }
       }
       RunLoop.main.add(timer, forMode: .common)
@@ -218,8 +237,17 @@ final class LogTailer: ObservableObject {
   }
 
   func stop() {
+    generation &+= 1
     pollTimer?.invalidate()
     pollTimer = nil
+    flushItem?.cancel()
+    flushItem = nil
+    pendingChunks.removeAll(keepingCapacity: false)
+    // Clear the reader *before* terminating: a process that ignores SIGTERM
+    // would keep the handler firing chunks into a drawer nobody is watching —
+    // the same shape as the closed-panel CPU trap, on the streaming side.
+    (process?.standardOutput.flatMap { $0 as? Pipe })?.fileHandleForReading
+      .readabilityHandler = nil
     if let process, process.isRunning {
       process.terminationHandler = nil
       process.terminate()
@@ -230,7 +258,7 @@ final class LogTailer: ObservableObject {
 
   // MARK: - Reading
 
-  private func startStream(toolPath: String, arguments: [String]) {
+  private func startStream(toolPath: String, arguments: [String], generation gen: UInt64) {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: toolPath)
     task.arguments = arguments
@@ -242,11 +270,11 @@ final class LogTailer: ObservableObject {
     pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
       let data = handle.availableData
       guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-      Task { @MainActor in self?.ingest(chunk) }
+      Task { @MainActor in self?.enqueueChunk(chunk, generation: gen) }
     }
     task.terminationHandler = { [weak self] _ in
       Task { @MainActor in
-        self?.finishStream()
+        self?.finishStream(generation: gen)
       }
     }
     do {
@@ -257,8 +285,10 @@ final class LogTailer: ObservableObject {
     }
   }
 
-  private func finishStream() {
+  func finishStream(generation expected: UInt64) {
+    guard expected == generation else { return }
     process?.standardOutput.flatMap { $0 as? Pipe }?.fileHandleForReading.readabilityHandler = nil
+    flushPendingChunks(generation: expected)
     if !carry.isEmpty {
       append([LogText.stripANSI(carry)])
       carry = ""
@@ -270,7 +300,33 @@ final class LogTailer: ObservableObject {
   private func append(_ new: [String]) {
     let dropped = max(0, lines.count + new.count - LogText.cap)
     lines = LogText.appendCapped(lines, adding: new)
-    firstLineNumber += dropped
+    if dropped > 0 { firstLineNumber += dropped }
+  }
+
+  /// Buffer a raw stream chunk and schedule a coalesced flush onto `@Published
+  /// lines`, capping UI redraws at ~20 Hz under heavy log output. Drops chunks
+  /// from an earlier generation (queued before `stop()`).
+  func enqueueChunk(_ chunk: String, generation expected: UInt64? = nil) {
+    let activeGen = expected ?? generation
+    guard activeGen == generation else { return }
+    pendingChunks.append(chunk)
+    guard flushItem == nil else { return }
+    let item = DispatchWorkItem { [weak self] in
+      MainActor.assumeIsolated { self?.flushPendingChunks(generation: activeGen) }
+    }
+    flushItem = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.streamCoalesceInterval, execute: item)
+  }
+
+  /// Drain all buffered stream chunks in a single `@Published` mutation.
+  func flushPendingChunks(generation expected: UInt64? = nil) {
+    if let expected, expected != generation { return }
+    flushItem?.cancel()
+    flushItem = nil
+    guard !pendingChunks.isEmpty else { return }
+    let combined = pendingChunks.joined()
+    pendingChunks.removeAll(keepingCapacity: true)
+    ingest(combined)
   }
 
   private func ingest(_ chunk: String) {
@@ -280,38 +336,50 @@ final class LogTailer: ObservableObject {
     append(complete.map(LogText.stripANSI))
   }
 
+  /// Apply a parsed snapshot, skipping `@Published` mutation when the lines
+  /// are unchanged so an idle container or terminal does not redraw every 2 s.
+  func applySnapshot(lines fresh: [String], exitCode: Int32) {
+    let next = fresh.count > LogText.cap ? Array(fresh.suffix(LogText.cap)) : fresh
+    if self.lines != next { self.lines = next }
+    let nextState: State =
+      self.lines.isEmpty
+      ? .ended(exitCode == 0 ? "no output yet" : "unavailable")
+      : .reading
+    if self.state != nextState { self.state = nextState }
+  }
+
   private func readSnapshot(
-    toolPath: String, arguments: [String], environment: [String: String] = [:]
+    toolPath: String, arguments: [String], environment: [String: String] = [:],
+    generation expected: UInt64
   ) {
     let source = self.source
     // Weak from the outermost closure: a weak capture only in the inner Task
     // still let the dispatch block hold the tailer strongly for the whole run.
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let result = ProcessRunner.run(toolPath, arguments, timeout: 8, environment: environment)
+      let parsed: [String]? = result.map { res in
+        let text = res.stdout.isEmpty ? res.stderr : res.stdout
+        // Split, drop leading blanks, and cap to `LogText.cap` off the main
+        // thread so large Terminal scrollbacks never copy or regex-strip on main.
+        let nonBlank = text.components(separatedBy: "\n")
+          .drop(while: { LogText.stripANSI($0).trimmingCharacters(in: .whitespaces).isEmpty })
+        return nonBlank.suffix(LogText.cap).map(LogText.stripANSI)
+      }
       Task { @MainActor [weak self] in
-        guard let self, self.source == source else { return }
-        guard let result else {
+        guard let self, self.generation == expected, self.source == source else { return }
+        guard let result, let capped = parsed else {
           self.state = .ended("could not run the CLI")
           return
         }
         if result.exitCode != 0, case .terminalTab = source,
           let reason = TerminalSessions.historyFailureReason(result.stderr)
         {
-          self.lines = []
+          if !self.lines.isEmpty { self.lines = [] }
           self.state = .ended(reason)
           return
         }
-        let text = result.stdout.isEmpty ? result.stderr : result.stdout
-        let fresh = text.components(separatedBy: "\n")
-          .map(LogText.stripANSI)
-          .drop(while: { $0.trimmingCharacters(in: .whitespaces).isEmpty })
         // Snapshots replace rather than append — the source is the current view.
-        self.lines = Array(fresh.suffix(LogText.cap))
-        if self.lines.isEmpty {
-          self.state = .ended(result.exitCode == 0 ? "no output yet" : "unavailable")
-        } else {
-          self.state = .reading
-        }
+        self.applySnapshot(lines: capped, exitCode: result.exitCode)
       }
     }
   }

@@ -119,47 +119,48 @@ extension PortListView {
 
   func activityRow(_ entry: ActivityEntry) -> some View {
     VStack(spacing: 0) {
-      HStack(alignment: .center, spacing: 8) {
-        activityIcon(entry.kind, size: 15)
-          .opacity(entry.isRunning ? 1 : 0.45)
-          .frame(width: 54, alignment: .trailing)
-        VStack(alignment: .leading, spacing: 2) {
-          HStack(spacing: 5) {
-            Text(entry.name)
-              .font(.system(size: 12, weight: .semibold))
-              .foregroundStyle(
-                entry.isRunning ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)
-              )
-              .lineLimit(1)
-              .truncationMode(.middle)
-            if entry.count > 1 {
-              Text(verbatim: "×\(entry.count)")
-                .font(.system(size: 9, weight: .medium, design: .rounded))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Color.secondary.opacity(0.15), in: Capsule())
-                .foregroundStyle(.secondary)
+      HoverableRow { isHovered, _ in
+        HStack(alignment: .center, spacing: 8) {
+          activityIcon(entry.kind, size: 15)
+            .opacity(entry.isRunning ? 1 : 0.45)
+            .frame(width: 54, alignment: .trailing)
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+              Text(entry.name)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(
+                  entry.isRunning ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)
+                )
+                .lineLimit(1)
+                .truncationMode(.middle)
+              if entry.count > 1 {
+                Text(verbatim: "×\(entry.count)")
+                  .font(.system(size: 9, weight: .medium, design: .rounded))
+                  .padding(.horizontal, 5)
+                  .padding(.vertical, 1)
+                  .background(Color.secondary.opacity(0.15), in: Capsule())
+                  .foregroundStyle(.secondary)
+              }
+              if entry.kind == .mcp, entry.attribution != .none {
+                badge(entry.attribution)
+              }
             }
-            if entry.kind == .mcp, entry.attribution != .none {
-              badge(entry.attribution)
-            }
+            activitySubline(entry)
           }
-          activitySubline(entry)
+          Spacer(minLength: 4)
+          activityTrailing(entry, isHovered: isHovered)
         }
-        Spacer(minLength: 4)
-        activityTrailing(entry)
+        .padding(.leading, 12)
+        .padding(.trailing, 10)
+        .padding(.vertical, 4.5)
+        .background(rowHighlight(isHovered))
+        .contentShape(Rectangle())
+        .onTapGesture {
+          guard LogSource.resolve(activity: entry).isAvailable else { return }
+          toggle(entry.id, mode: .logs)
+        }
+        .help(entry.detail)
       }
-      .padding(.leading, 12)
-      .padding(.trailing, 10)
-      .padding(.vertical, 4.5)
-      .background(rowHighlight(entry.id))
-      .contentShape(Rectangle())
-      .onTapGesture {
-        guard LogSource.resolve(activity: entry).isAvailable else { return }
-        toggle(entry.id, mode: .logs)
-      }
-      .onHover { hovering in hover(entry.id, hovering: hovering) }
-      .help(entry.detail)
 
       if isShowing(entry.id, .logs) {
         LogPanelView(
@@ -195,18 +196,18 @@ extension PortListView {
 
   /// Same usage-then-actions swap as port rows. Containers have no host pid,
   /// so only MCP rows carry a sparkline.
-  func activityTrailing(_ entry: ActivityEntry) -> some View {
+  func activityTrailing(_ entry: ActivityEntry, isHovered: Bool) -> some View {
     ZStack(alignment: .trailing) {
       usageStrip(entry.usage, pid: entry.pids.first ?? -1)
-        .opacity(hoveredRowID == entry.id ? 0 : 1)
-      activityActions(entry)
+        .opacity(isHovered ? 0 : 1)
+      activityActions(entry, isHovered: isHovered)
     }
   }
 
-  func activityActions(_ entry: ActivityEntry) -> some View {
+  func activityActions(_ entry: ActivityEntry, isHovered: Bool) -> some View {
     // A stopped container's Start button is the row's whole point — don't hide
     // it behind hover the way the destructive actions are hidden.
-    let visible = hoveredRowID == entry.id || !entry.isRunning
+    let visible = isHovered || !entry.isRunning
     return HStack(spacing: 10) {
       if let port = entry.ports.first,
         let url = URL(string: "http://127.0.0.1:\(port)")
