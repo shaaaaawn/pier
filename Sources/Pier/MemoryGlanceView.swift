@@ -89,30 +89,33 @@ extension MemoryFormat {
   }
 }
 
-/// Startup-disk free space, sitting right after the memory glance in the same
-/// footer row. Its own view with its own layout priority, so as the panel
-/// narrows the footer gives way in a deliberate order: "Updated" goes first,
-/// then this, and the memory glance never does — no wrapping, no extra height.
+/// Startup-disk free space: the quietest item in the footer row — tertiary,
+/// like "Updated", because it moves over days, not seconds.
+///
+/// It used to have the lowest priority in the row, and at the default 440pt
+/// the heat glance's range lines took the room, so it never showed at all.
+/// The footer now places it in one ordered list with the heat glance (see
+/// `PortListView.footer`): the range lines go before it does, and it goes
+/// short ("494 GB") before the CPU figure does.
 struct DiskGlanceView: View {
   @ObservedObject var monitor: MemoryMonitor
+  /// "494 GB" rather than "494 GB free"; the tooltip still says which.
+  var short = false
 
   var body: some View {
     if let disk = monitor.disk {
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 3) {
-          Image(systemName: "internaldrive")
-          Text("\(DiskSpace.format(disk.free)) free")
-            .monospacedDigit()
-        }
-        .font(.system(size: 10))
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-        .help(MemoryFormat.diskTooltip(disk))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(MemoryFormat.diskTooltip(disk))
-        // Too narrow: drop out entirely rather than truncate to "89 G…".
-        Color.clear.frame(width: 0, height: 0)
+      let free = DiskSpace.format(disk.free)
+      HStack(spacing: 3) {
+        Image(systemName: "internaldrive")
+        Text(short ? free : free + " free")
+          .monospacedDigit()
       }
+      .font(.system(size: 10))
+      .foregroundStyle(.tertiary)
+      .fixedSize()
+      .help(MemoryFormat.diskTooltip(disk))
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel(MemoryFormat.diskTooltip(disk))
     }
   }
 }
@@ -139,6 +142,22 @@ extension MemoryFormat {
 struct CPUGlanceView: View {
   @ObservedObject var monitor: MemoryMonitor
   let busiest: [BusyProcess]
+  /// Which width to draw. The footer tries these widest-first, *together
+  /// with the disk glance's forms*, so the order things give way in is one
+  /// explicit list there rather than a tug-of-war between layout priorities.
+  var form: Form = .lines
+
+  enum Form: CaseIterable {
+    /// "🌡 ─•─ 81° · CPU ─•─ 57%"
+    case lines
+    /// "🌡 81° · CPU 57%"
+    case plain
+    /// "🌡 81°": the temperature if there is one, else CPU.
+    case number
+    /// The thermometer alone. Strain lengthens the memory text, so this is
+    /// exactly when the room runs out — and when the colour matters most.
+    case icon
+  }
 
   static let temperatureScale: ClosedRange<Double> = 30...105
   static let cpuScale: ClosedRange<Double> = 0...1
@@ -150,29 +169,28 @@ struct CPUGlanceView: View {
         cpu: cpu, cpuRange: monitor.cpuRange, thermal: thermal,
         temperature: monitor.temperature, temperatureRange: monitor.temperatureRange,
         busiest: busiest)
-      ViewThatFits(in: .horizontal) {
-        label(cpu: cpu, thermal: thermal, lines: true)
-        label(cpu: cpu, thermal: thermal, lines: false)
-        // One number: the temperature if there is one, else CPU.
-        HStack(spacing: 3) {
-          Image(systemName: Self.symbol(thermal))
-            .foregroundStyle(Self.tint(thermal))
-          Text(
-            monitor.temperature.map { TemperatureReading.format($0.cpuAverage) }
-              ?? CPULoad.format(cpu)
-          )
-          .monospacedDigit()
-        }
-        .font(.system(size: 10))
-        .foregroundStyle(.secondary)
-        .fixedSize()
-        // Narrowest: the thermometer alone. Strain lengthens the memory text,
-        // so this is exactly when the room runs out — and when the colour
-        // matters most.
-        Image(systemName: Self.symbol(thermal))
+      Group {
+        switch form {
+        case .lines: label(cpu: cpu, thermal: thermal, lines: true)
+        case .plain: label(cpu: cpu, thermal: thermal, lines: false)
+        case .number:
+          HStack(spacing: 3) {
+            Image(systemName: Self.symbol(thermal))
+              .foregroundStyle(Self.tint(thermal))
+            Text(
+              monitor.temperature.map { TemperatureReading.format($0.cpuAverage) }
+                ?? CPULoad.format(cpu)
+            )
+            .monospacedDigit()
+          }
           .font(.system(size: 10))
-          .foregroundStyle(Self.tint(thermal))
-        Color.clear.frame(width: 0, height: 0)
+          .foregroundStyle(.secondary)
+          .fixedSize()
+        case .icon:
+          Image(systemName: Self.symbol(thermal))
+            .font(.system(size: 10))
+            .foregroundStyle(Self.tint(thermal))
+        }
       }
       .help(tooltip)
       .accessibilityElement(children: .ignore)

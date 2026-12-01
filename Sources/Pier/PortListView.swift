@@ -217,11 +217,8 @@ struct PortListView: View {
     HStack(spacing: 8) {
       if let memoryMonitor {
         MemoryGlanceView(monitor: memoryMonitor)
-        // Heat outranks disk: it changes minute to minute, disk doesn't.
-        CPUGlanceView(monitor: memoryMonitor, busiest: monitor.busiest)
+        heatAndDisk(memoryMonitor)
           .layoutPriority(-0.25)
-        DiskGlanceView(monitor: memoryMonitor)
-          .layoutPriority(-0.5)
       }
       // At the 340pt minimum the glance and "Updated" don't both fit. The
       // glance is the information; the refresh age is the part that yields —
@@ -250,6 +247,29 @@ struct PortListView: View {
     .padding(.leading, 14)
     .padding(.trailing, 8)
     .padding(.vertical, 7)
+  }
+
+  /// The heat and disk glances as one unit, widest first. Each step gives up
+  /// the least useful thing left: the range lines, then the word "free", then
+  /// the CPU figure, then the temperature, and the free space last of all but
+  /// the thermometer. Memory sits outside this and never gives way.
+  func heatAndDisk(_ memory: MemoryMonitor) -> some View {
+    let busiest = monitor.busiest
+    func pair(_ heat: CPUGlanceView.Form, short: Bool) -> some View {
+      HStack(spacing: 8) {
+        CPUGlanceView(monitor: memory, busiest: busiest, form: heat)
+        DiskGlanceView(monitor: memory, short: short)
+      }
+    }
+    return ViewThatFits(in: .horizontal) {
+      pair(.lines, short: false)
+      pair(.plain, short: false)
+      pair(.plain, short: true)
+      pair(.number, short: true)
+      pair(.icon, short: true)
+      CPUGlanceView(monitor: memory, busiest: busiest, form: .icon)
+      Color.clear.frame(width: 0, height: 0)
+    }
   }
 
   /// Corner grip: drag to resize both dimensions, double-click to reset.
