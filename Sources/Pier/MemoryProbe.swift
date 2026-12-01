@@ -104,6 +104,15 @@ enum MemoryProbe {
   static let fixtureDisk = DiskSnapshot(
     free: 88_700_000_000, total: 494_400_000_000, availableIncludingPurgeable: 91_900_000_000)
 
+  /// Free space getting tighter as the memory fixtures do, so the renders show
+  /// the disk glance in all three colours: 89 GB, 14 GB (orange), 1.2 GB (red).
+  static let fixtureDisks: [String: DiskSnapshot] = [
+    "warning": DiskSnapshot(
+      free: 14_200_000_000, total: 494_400_000_000, availableIncludingPurgeable: 15_100_000_000),
+    "critical": DiskSnapshot(
+      free: 1_160_000_000, total: 494_400_000_000, availableIncludingPurgeable: 1_160_000_000),
+  ]
+
   /// `--render-fixture-memory <dir>`: the **full panel**, not the glance alone,
   /// at the 340pt minimum and the 440pt default. A glance rendered in isolation
   /// can't show the footer overflowing — the same failure as the chip row (trap
@@ -125,7 +134,8 @@ enum MemoryProbe {
           .environment(
             \.memoryMonitor,
             MemoryMonitor(
-              fixed: snapshot, disk: fixtureDisk, thermal: heat[name]?.thermal ?? .nominal,
+              fixed: snapshot, disk: fixtureDisks[name] ?? fixtureDisk,
+              thermal: heat[name]?.thermal ?? .nominal,
               cpu: heat[name]?.cpu, cpuRange: heat[name]?.cpuRange,
               temperature: heat[name].map { reading($0.celsius) },
               temperatureRange: heat[name]?.range))

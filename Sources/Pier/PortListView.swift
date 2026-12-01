@@ -267,6 +267,9 @@ struct PortListView: View {
       pair(.plain, short: true)
       pair(.number, short: true)
       pair(.icon, short: true)
+      // One item left: a disk running out outranks the thermometer, whose
+      // colour the menu bar dot already carries.
+      LastGlanceView(monitor: memory, busiest: busiest)
       CPUGlanceView(monitor: memory, busiest: busiest, form: .icon)
       Color.clear.frame(width: 0, height: 0)
     }

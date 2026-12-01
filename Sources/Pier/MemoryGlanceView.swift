@@ -111,11 +111,32 @@ struct DiskGlanceView: View {
           .monospacedDigit()
       }
       .font(.system(size: 10))
-      .foregroundStyle(.tertiary)
+      // Quiet until it matters: the same adaptive orange / red as the memory
+      // bar and the menu bar dot when space runs low.
+      .foregroundStyle(
+        disk.level.statusTint.map { AnyShapeStyle(Color(nsColor: $0)) }
+          ?? AnyShapeStyle(.tertiary)
+      )
       .fixedSize()
       .help(MemoryFormat.diskTooltip(disk))
       .accessibilityElement(children: .ignore)
       .accessibilityLabel(MemoryFormat.diskTooltip(disk))
+    }
+  }
+}
+
+/// The footer's narrowest heat-or-disk slot: the free space when it is low
+/// (orange or red), else the thermometer. Its own view so it observes the
+/// monitor; the panel deliberately doesn't.
+struct LastGlanceView: View {
+  @ObservedObject var monitor: MemoryMonitor
+  let busiest: [BusyProcess]
+
+  var body: some View {
+    if let disk = monitor.disk, disk.level != .normal {
+      DiskGlanceView(monitor: monitor, short: true)
+    } else {
+      CPUGlanceView(monitor: monitor, busiest: busiest, form: .icon)
     }
   }
 }
@@ -125,6 +146,11 @@ extension MemoryFormat {
   /// with Finder about how much space there is.
   static func diskTooltip(_ d: DiskSnapshot) -> String {
     var lines = ["Startup disk: \(DiskSpace.format(d.free)) free of \(DiskSpace.format(d.total))"]
+    switch d.level {
+    case .normal: break
+    case .warning: lines.append("Low on space: under 20 GB, about what a macOS update needs")
+    case .critical: lines.append("Almost full: under 5 GB, so swap and builds may fail")
+    }
     if let available = d.availableIncludingPurgeable, available > d.free {
       lines.append("\(DiskSpace.format(available)) available incl. purgeable (Finder's figure)")
     }

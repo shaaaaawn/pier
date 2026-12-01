@@ -176,8 +176,11 @@ The footer shows, left to right:
   band for its low–high over the last 30 minutes, and a dot for now. The
   tooltip adds the hottest core, the GPU, fan speeds, and the three busiest
   processes (in Activity Monitor's "% of one core", so up to 100% × cores).
-- **Disk** — free space on the startup volume, in the faintest text in the row;
-  the tooltip gives the total and Finder's figure including purgeable space.
+- **Disk** — free space on the startup volume, in the faintest text in the row
+  until space runs low: orange under 20 GB (about what a macOS update needs),
+  red under 5 GB, in the memory bar's colours. Judged on Finder's figure, since
+  macOS frees purgeable space on demand. Under 10 GB it shows a decimal
+  ("1.2 GB"). The tooltip gives the total, Finder's figure, and why it's low.
 
 Temperatures come from the Mac's System Management Controller and are
 descriptive only — "hot" (the colour, the menu bar dot) is macOS's own thermal
@@ -186,7 +189,8 @@ omitted and CPU is shown alone. Verified on an M1 Max.
 
 The footer narrows gracefully, giving up the least useful thing first: the
 range lines, then the word "free", then the CPU figure, then the temperature
-(leaving the coloured thermometer), then the free space. Memory never gives way.
+(leaving the coloured thermometer), then the free space — unless the free space
+is orange or red, when it outlasts the thermometer. Memory never gives way.
 At the default 440 pt width the footer reads "81° · CPU 57%" and the free space;
 the range lines need a wider panel.
 
